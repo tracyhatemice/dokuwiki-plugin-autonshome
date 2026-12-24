@@ -1,0 +1,7 @@
+base   translation
+author Dev Fixture
+email  dev@example.com
+date   2026-12-24
+name   Translation Test Stub
+desc   Minimal offline Translation helper stub for autonshome Docker smoke tests
+url    https://www.dokuwiki.org/plugin:translation

@@ -1,0 +1,7 @@
+base   autonshome
+author tracyhatemice
+email  tracyhatemice@users.noreply.github.com
+date   2026-12-24
+name   Autonshome plugin
+desc   Redirect logged-in users from the start page to their sole ACL-accessible namespace start page
+url    https://github.com/tracyhatemice/dokuwiki-plugin-autonshome
