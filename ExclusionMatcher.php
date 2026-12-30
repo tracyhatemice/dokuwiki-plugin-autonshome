@@ -34,9 +34,9 @@ class ExclusionMatcher
     {
         global $conf;
 
-        $cacheKey = (string)($conf['sepchar'] ?? '_')
-            . "\0" . (string)($conf['deaccent'] ?? 1)
-            . "\0" . (string)($conf['useslash'] ?? 0)
+        $cacheKey = ($conf['sepchar'] ?? '_')
+            . "\0" . ($conf['deaccent'] ?? 1)
+            . "\0" . ($conf['useslash'] ?? 0)
             . "\0" . $raw;
         if (isset(self::$parsedRulesCache[$cacheKey])) {
             return self::$parsedRulesCache[$cacheKey];

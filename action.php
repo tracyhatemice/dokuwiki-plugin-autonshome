@@ -457,7 +457,7 @@ class action_plugin_autonshome extends ActionPlugin
     ): ?string {
         global $AUTH_ACL;
 
-        $sortedGroups = array_values(array_unique(array_map('strval', $groups)));
+        $sortedGroups = array_values(array_unique(array_map(strval(...), $groups)));
         sort($sortedGroups, SORT_STRING);
 
         $sortedExcluded = array_values(array_unique($excluded));
@@ -466,7 +466,7 @@ class action_plugin_autonshome extends ActionPlugin
         $sortedLangRoots = array_values(array_unique($languageRoots));
         sort($sortedLangRoots, SORT_STRING);
 
-        $aclLines = is_array($AUTH_ACL) ? array_map('strval', $AUTH_ACL) : [];
+        $aclLines = is_array($AUTH_ACL) ? array_map(strval(...), $AUTH_ACL) : [];
         $aclHash = hash('sha256', (string)json_encode($aclLines));
 
         $keyPayload = json_encode([
