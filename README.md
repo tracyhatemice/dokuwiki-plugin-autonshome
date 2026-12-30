@@ -24,6 +24,7 @@ All settings are in the Configuration Manager under *Autonshome*:
 |---------|---------|---------|
 | `excluded_namespaces` | *(empty)* | Multi-line per-group / per-user namespace exclusion rules (one per line). Blank lines and `#` comments are ignored. |
 | `use_translation` | on | Integrate with the Translation plugin when installed (match translated root start pages and redirect to the matching translation of the target start page). |
+| `max_depth` | `16` | Maximum logical namespace depth scanned when discovering a user's accessible namespaces (`1–64`). Translation language prefixes (e.g. `en`, `zh`) do not count towards this depth. |
 
 ### Rule syntax (`excluded_namespaces`)
 

@@ -8,6 +8,29 @@ namespace dokuwiki\plugin\autonshome;
  */
 class NamespaceDiscovery
 {
+    /** Default maximum logical namespace depth scanned below each root/language tree */
+    public const DEFAULT_MAX_DEPTH = 16;
+
+    /** Hard upper safety clamp for configured maximum recursion depth */
+    public const MAX_DEPTH_LIMIT = 64;
+
+    /**
+     * Normalize a configured or caller-supplied max depth into [1, MAX_DEPTH_LIMIT].
+     *
+     * Non-positive or null values fall back to DEFAULT_MAX_DEPTH.
+     *
+     * @param int|null $maxDepth
+     * @return int
+     */
+    public static function normalizeMaxDepth(?int $maxDepth): int
+    {
+        if ($maxDepth === null || $maxDepth <= 0) {
+            return self::DEFAULT_MAX_DEPTH;
+        }
+
+        return min($maxDepth, self::MAX_DEPTH_LIMIT);
+    }
+
     /**
      * Find the single non-excluded logical namespace readable by the current user.
      *
@@ -16,12 +39,16 @@ class NamespaceDiscovery
      * subtrees into their highest readable ancestor and short-circuiting as soon as
      * two distinct logical namespaces are found.
      *
+     * Depth is measured from logical namespace depth (translation language prefixes
+     * such as 'ja' or 'en' do not count towards $maxDepth).
+     *
      * @param string $dataDir path to DokuWiki's pages directory ($conf['datadir'])
-     * @param string[] $excludedNamespaces normalized excluded logical namespaces
+     * @param string[] $excludedNamespaces excluded logical namespaces
      * @param string[] $languageRoots top-level translation language dirs to skip in base tree
      * @param string $activeLangPrefix active translation namespace prefix (e.g. 'zh'), or ''
      * @param callable|null $aclChecker optional callback(string $id): int defaulting to auth_quickaclcheck()
      * @param string $fallbackLangPrefix optional default-language namespace prefix (Method 2, e.g. 'en')
+     * @param int|null $maxDepth maximum logical namespace depth (defaults to DEFAULT_MAX_DEPTH)
      * @return string|null sole accessible logical namespace, or null when 0 or 2+ exist
      */
     public static function findSingleAccessibleNamespace(
@@ -30,9 +57,12 @@ class NamespaceDiscovery
         array $languageRoots = [],
         string $activeLangPrefix = '',
         ?callable $aclChecker = null,
-        string $fallbackLangPrefix = ''
+        string $fallbackLangPrefix = '',
+        ?int $maxDepth = null
     ): ?string {
         $checker = $aclChecker ?? auth_quickaclcheck(...);
+        $normalizedExcluded = ExclusionMatcher::normalizeExcludedNamespaces($excludedNamespaces);
+        $effectiveMaxDepth = self::normalizeMaxDepth($maxDepth);
         $found = [];
 
         $activeLangPrefix = cleanID(trim($activeLangPrefix, ':'));
@@ -42,10 +72,12 @@ class NamespaceDiscovery
                 $langDir,
                 '',
                 $activeLangPrefix,
-                $excludedNamespaces,
+                $normalizedExcluded,
                 [],
                 $checker,
-                $found
+                $found,
+                0,
+                $effectiveMaxDepth
             );
         }
 
@@ -56,10 +88,12 @@ class NamespaceDiscovery
                 $fallbackDir,
                 '',
                 $fallbackLangPrefix,
-                $excludedNamespaces,
+                $normalizedExcluded,
                 [],
                 $checker,
-                $found
+                $found,
+                0,
+                $effectiveMaxDepth
             );
         }
 
@@ -68,10 +102,12 @@ class NamespaceDiscovery
                 $dataDir,
                 '',
                 '',
-                $excludedNamespaces,
+                $normalizedExcluded,
                 $languageRoots,
                 $checker,
-                $found
+                $found,
+                0,
+                $effectiveMaxDepth
             );
         }
 
@@ -84,10 +120,12 @@ class NamespaceDiscovery
      * @param string $dir filesystem path of the directory being scanned
      * @param string $logicalPrefix logical namespace prefix (without language prefix)
      * @param string $aclPrefix concrete ACL namespace prefix (includes language prefix if any)
-     * @param string[] $excludedNamespaces normalized excluded logical namespaces
+     * @param string[] $excludedNamespaces pre-normalized excluded logical namespaces
      * @param string[] $skipTopDirs top-level segments to skip when $logicalPrefix === ''
      * @param callable $aclChecker ACL permission evaluator
      * @param string[] $found accumulated distinct accessible logical namespaces
+     * @param int $depth current logical depth (0 at root/language container)
+     * @param int $maxDepth maximum logical depth to scan
      * @return void
      */
     private static function scanDirectory(
@@ -97,9 +135,11 @@ class NamespaceDiscovery
         array $excludedNamespaces,
         array $skipTopDirs,
         callable $aclChecker,
-        array &$found
+        array &$found,
+        int $depth = 0,
+        int $maxDepth = self::DEFAULT_MAX_DEPTH
     ): void {
-        if (count($found) >= 2 || !is_dir($dir)) {
+        if ($depth >= $maxDepth || count($found) >= 2 || !is_dir($dir)) {
             return;
         }
 
@@ -113,7 +153,8 @@ class NamespaceDiscovery
             if ($entry === '.' || $entry === '..' || $entry[0] === '.' || $entry[0] === '_') {
                 continue;
             }
-            if (is_dir($dir . '/' . $entry)) {
+            $path = $dir . '/' . $entry;
+            if (!is_link($path) && is_dir($path)) {
                 $entries[] = $entry;
             }
         }
@@ -136,7 +177,7 @@ class NamespaceDiscovery
                 continue;
             }
 
-            if (ExclusionMatcher::isExcluded($logicalNs, $excludedNamespaces)) {
+            if (ExclusionMatcher::isExcludedNormalized($logicalNs, $excludedNamespaces)) {
                 continue;
             }
 
@@ -150,7 +191,9 @@ class NamespaceDiscovery
                         $logicalNs,
                         $aclNs,
                         $excludedNamespaces,
-                        $aclChecker
+                        $aclChecker,
+                        $depth + 1,
+                        $maxDepth
                     )
                 ) {
                     self::recordNamespace($found, $logicalNs);
@@ -168,7 +211,9 @@ class NamespaceDiscovery
                 $excludedNamespaces,
                 [],
                 $aclChecker,
-                $found
+                $found,
+                $depth + 1,
+                $maxDepth
             );
         }
     }
@@ -177,13 +222,15 @@ class NamespaceDiscovery
      * Check whether a readable namespace directory contains at least one readable, non-excluded page.
      *
      * Inspects direct .txt files first (exiting on the first readable page) before recursing into
-     * non-excluded subdirectories.
+     * non-excluded subdirectories up to $maxDepth.
      *
      * @param string $dir filesystem path
      * @param string $logicalNs logical namespace of $dir
      * @param string $aclNs concrete ACL namespace of $dir
-     * @param string[] $excludedNamespaces normalized excluded logical namespaces
+     * @param string[] $excludedNamespaces pre-normalized excluded logical namespaces
      * @param callable $aclChecker ACL permission evaluator
+     * @param int $depth current logical depth of $dir (1 for top-level namespace)
+     * @param int $maxDepth maximum logical depth to inspect
      * @return bool
      */
     private static function hasReadableNonExcludedPage(
@@ -191,8 +238,14 @@ class NamespaceDiscovery
         string $logicalNs,
         string $aclNs,
         array $excludedNamespaces,
-        callable $aclChecker
+        callable $aclChecker,
+        int $depth = 1,
+        int $maxDepth = self::DEFAULT_MAX_DEPTH
     ): bool {
+        if ($depth > $maxDepth) {
+            return false;
+        }
+
         $dh = @opendir($dir);
         if ($dh === false) {
             return false;
@@ -205,6 +258,9 @@ class NamespaceDiscovery
                 continue;
             }
             $path = $dir . '/' . $entry;
+            if (is_link($path)) {
+                continue;
+            }
             if (is_dir($path)) {
                 $dirs[] = $entry;
             } elseif (str_ends_with($entry, '.txt') && is_file($path)) {
@@ -228,6 +284,10 @@ class NamespaceDiscovery
             }
         }
 
+        if ($depth >= $maxDepth) {
+            return false;
+        }
+
         sort($dirs, SORT_STRING);
         foreach ($dirs as $sub) {
             $segment = utf8_decodeFN($sub);
@@ -235,7 +295,7 @@ class NamespaceDiscovery
             if ($segment === '' || $childLogicalNs !== cleanID($childLogicalNs)) {
                 continue;
             }
-            if (ExclusionMatcher::isExcluded($childLogicalNs, $excludedNamespaces)) {
+            if (ExclusionMatcher::isExcludedNormalized($childLogicalNs, $excludedNamespaces)) {
                 continue;
             }
             $childAclNs = $aclNs . ':' . $segment;
@@ -245,7 +305,9 @@ class NamespaceDiscovery
                     $childLogicalNs,
                     $childAclNs,
                     $excludedNamespaces,
-                    $aclChecker
+                    $aclChecker,
+                    $depth + 1,
+                    $maxDepth
                 )
             ) {
                 return true;

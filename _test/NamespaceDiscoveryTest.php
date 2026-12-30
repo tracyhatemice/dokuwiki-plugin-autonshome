@@ -410,4 +410,110 @@ class NamespaceDiscoveryTest extends DokuWikiTest
             )
         );
     }
+
+    /**
+     * Circular directory symlinks, symlinked namespaces, and symlinked .txt files are skipped
+     * safely, while accessing $dataDir itself through a symlink still works.
+     */
+    public function testSymlinkLoopsAndSymlinkedPagesAreSkippedSafely(): void
+    {
+        saveWikiText('alpha:start', 'Alpha', 'test');
+        io_mkdir_p($this->testDataDir . '/onlysym');
+        io_mkdir_p($this->testDataDir . '/denied_parent');
+        io_mkdir_p($this->testDataDir . '/readable_only_loop');
+
+        // Circular symlink inside a readable namespace (both with and without direct pages) and inside a denied parent
+        symlink('..', $this->testDataDir . '/alpha/loop');
+        symlink('..', $this->testDataDir . '/readable_only_loop/loop');
+        symlink('..', $this->testDataDir . '/denied_parent/loop');
+        // Symlinked top-level namespace pointing at alpha (would appear as a 2nd namespace if followed)
+        symlink($this->testDataDir . '/alpha', $this->testDataDir . '/sym_ns');
+        // Symlinked .txt file inside an otherwise empty namespace
+        symlink($this->testDataDir . '/alpha/start.txt', $this->testDataDir . '/onlysym/doc.txt');
+
+        $dataDirLink = TMP_DIR . '/autonshome_link_' . bin2hex(random_bytes(6));
+        symlink($this->testDataDir, $dataDirLink);
+
+        try {
+            $this->setUserAndAcl('bob', ['user'], [
+                "*\t@user\t1",
+                "denied_parent:*\t@user\t0",
+            ]);
+
+            $this->assertSame(
+                'alpha',
+                NamespaceDiscovery::findSingleAccessibleNamespace($this->testDataDir, [])
+            );
+
+            // Accessing $dataDir itself via a symlink still discovers 'alpha'
+            $this->assertSame(
+                'alpha',
+                NamespaceDiscovery::findSingleAccessibleNamespace($dataDirLink, [])
+            );
+        } finally {
+            @unlink($this->testDataDir . '/alpha/loop');
+            @unlink($this->testDataDir . '/readable_only_loop/loop');
+            @unlink($this->testDataDir . '/denied_parent/loop');
+            @unlink($this->testDataDir . '/sym_ns');
+            @unlink($this->testDataDir . '/onlysym/doc.txt');
+            @unlink($dataDirLink);
+        }
+    }
+
+    /**
+     * Recursion respects maxDepth on logical namespace depth and does not count translation prefixes.
+     */
+    public function testRecursionRespectsMaxDepthAndExcludesTranslationPrefixFromDepth(): void
+    {
+        // Normalization bounds
+        $this->assertSame(NamespaceDiscovery::DEFAULT_MAX_DEPTH, NamespaceDiscovery::normalizeMaxDepth(null));
+        $this->assertSame(NamespaceDiscovery::DEFAULT_MAX_DEPTH, NamespaceDiscovery::normalizeMaxDepth(0));
+        $this->assertSame(NamespaceDiscovery::DEFAULT_MAX_DEPTH, NamespaceDiscovery::normalizeMaxDepth(-5));
+        $this->assertSame(NamespaceDiscovery::MAX_DEPTH_LIMIT, NamespaceDiscovery::normalizeMaxDepth(999));
+        $this->assertSame(4, NamespaceDiscovery::normalizeMaxDepth(4));
+
+        // Logical depth 4 under root and under translation prefix 'ja'
+        saveWikiText('d1:d2:d3:d4:start', 'Deep Root', 'test');
+        saveWikiText('ja:d1:d2:d3:d4:start', 'Deep JA', 'test');
+
+        $acl = [
+            "*\t@ALL\t0",
+            "d1:d2:d3:d4:*\t@user\t1",
+            "ja:d1:d2:d3:d4:*\t@user\t1",
+        ];
+        $this->setUserAndAcl('bob', ['user'], $acl);
+
+        // At maxDepth=3, logical depth 4 is beyond the cap on both root and translated trees
+        $this->assertNull(
+            NamespaceDiscovery::findSingleAccessibleNamespace($this->testDataDir, [], ['ja'], '', null, '', 3)
+        );
+        $this->assertNull(
+            NamespaceDiscovery::findSingleAccessibleNamespace($this->testDataDir, [], ['ja'], 'ja', null, '', 3)
+        );
+
+        // At maxDepth=4, logical depth 4 is discovered on both root and translated 'ja' tree
+        $this->assertSame(
+            'd1:d2:d3:d4',
+            NamespaceDiscovery::findSingleAccessibleNamespace($this->testDataDir, [], ['ja'], '', null, '', 4)
+        );
+        $this->assertSame(
+            'd1:d2:d3:d4',
+            NamespaceDiscovery::findSingleAccessibleNamespace($this->testDataDir, [], ['ja'], 'ja', null, '', 4)
+        );
+
+        // hasReadableNonExcludedPage() also honors maxDepth when a readable parent only has a deeper page
+        $calls = 0;
+        $countingChecker = static function (string $id) use (&$calls): int {
+            $calls++;
+            return str_starts_with($id, 'd1:d2:d3:') ? AUTH_READ : AUTH_NONE;
+        };
+        $this->assertNull(
+            NamespaceDiscovery::findSingleAccessibleNamespace($this->testDataDir, [], ['ja'], '', $countingChecker, '', 3)
+        );
+        $this->assertLessThanOrEqual(4, $calls);
+        $this->assertSame(
+            'd1:d2:d3',
+            NamespaceDiscovery::findSingleAccessibleNamespace($this->testDataDir, [], ['ja'], '', $countingChecker, '', 4)
+        );
+    }
 }

@@ -138,4 +138,58 @@ class ExclusionMatcherTest extends DokuWikiTest
         $this->assertFalse(ExclusionMatcher::isExcluded('shared2', ['shared']));
         $this->assertFalse(ExclusionMatcher::isExcluded('clients:internal_v2', ['clients:internal']));
     }
+
+    /**
+     * Pre-normalizing excluded namespaces deduplicates, trims, and discards empty entries.
+     */
+    public function testNormalizeExcludedNamespacesDeduplicatesAndCleans(): void
+    {
+        $normalized = ExclusionMatcher::normalizeExcludedNamespaces([
+            ':Shared:',
+            '',
+            '   ',
+            '::: ',
+            'CLIENTS:Internal:',
+            'shared',
+            'wiki',
+        ]);
+
+        $this->assertSame(['shared', 'clients:internal', 'wiki'], $normalized);
+    }
+
+    /**
+     * Pre-normalized exclusion matching handles exact/descendant matches without matching siblings or empty strings.
+     */
+    public function testIsExcludedNormalizedMatchesExactAndDescendantOnly(): void
+    {
+        $excluded = ExclusionMatcher::normalizeExcludedNamespaces([':Shared:', 'clients:internal']);
+
+        $this->assertTrue(ExclusionMatcher::isExcludedNormalized('shared', $excluded));
+        $this->assertTrue(ExclusionMatcher::isExcludedNormalized('shared:faq', $excluded));
+        $this->assertTrue(ExclusionMatcher::isExcludedNormalized('clients:internal', $excluded));
+        $this->assertTrue(ExclusionMatcher::isExcludedNormalized('clients:internal:sub', $excluded));
+        $this->assertFalse(ExclusionMatcher::isExcludedNormalized('', $excluded));
+        $this->assertFalse(ExclusionMatcher::isExcludedNormalized('clients', $excluded));
+        $this->assertFalse(ExclusionMatcher::isExcludedNormalized('shared_docs', $excluded));
+    }
+
+    /**
+     * Bounded parseRules() cache returns exact results across repeated calls and evictions.
+     */
+    public function testParseRulesCacheHandlesRepeatedAndEvictedConfigs(): void
+    {
+        for ($i = 0; $i < 40; $i++) {
+            $raw = "@group{$i} = ns_{$i}";
+            $parsed = ExclusionMatcher::parseRules($raw);
+            $this->assertSame([
+                [
+                    'subjects' => "@group{$i}",
+                    'namespaces' => ["ns_{$i}"],
+                ],
+            ], $parsed);
+        }
+
+        $this->assertSame('ns_0', ExclusionMatcher::parseRules('@group0 = ns_0')[0]['namespaces'][0]);
+        $this->assertSame('ns_39', ExclusionMatcher::parseRules('@group39 = ns_39')[0]['namespaces'][0]);
+    }
 }

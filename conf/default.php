@@ -8,3 +8,4 @@
 
 $conf['excluded_namespaces'] = '';
 $conf['use_translation'] = 1;
+$conf['max_depth'] = 16;

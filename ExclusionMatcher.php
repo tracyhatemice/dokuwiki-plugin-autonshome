@@ -14,17 +14,34 @@ namespace dokuwiki\plugin\autonshome;
  */
 class ExclusionMatcher
 {
+    /** Maximum distinct raw rule strings retained in the in-memory parse cache */
+    private const MAX_RULES_CACHE_ENTRIES = 32;
+
+    /** @var array<string, array<int, array{subjects: string, namespaces: string[]}>> */
+    private static array $parsedRulesCache = [];
+
     /**
      * Parse raw multi-line excluded_namespaces configuration into structured rules.
      *
      * Malformed lines (missing '=', empty subjects, or empty namespaces after
      * normalization) are silently skipped so a configuration typo cannot break the wiki.
+     * Results are memoized per raw config string.
      *
      * @param string $raw raw configuration string
      * @return array<int, array{subjects: string, namespaces: string[]}>
      */
     public static function parseRules(string $raw): array
     {
+        global $conf;
+
+        $cacheKey = (string)($conf['sepchar'] ?? '_')
+            . "\0" . (string)($conf['deaccent'] ?? 1)
+            . "\0" . (string)($conf['useslash'] ?? 0)
+            . "\0" . $raw;
+        if (isset(self::$parsedRulesCache[$cacheKey])) {
+            return self::$parsedRulesCache[$cacheKey];
+        }
+
         $rules = [];
         $lines = preg_split('/\r\n|\r|\n/', $raw) ?: [];
 
@@ -42,16 +59,7 @@ class ExclusionMatcher
                 continue;
             }
 
-            $namespaces = [];
-            $seen = [];
-            foreach (preg_split('/[\s,]+/', $nsPart) ?: [] as $token) {
-                $normalized = cleanID(trim($token, ':'));
-                if ($normalized === '' || isset($seen[$normalized])) {
-                    continue;
-                }
-                $seen[$normalized] = true;
-                $namespaces[] = $normalized;
-            }
+            $namespaces = self::normalizeExcludedNamespaces(preg_split('/[\s,]+/', $nsPart) ?: []);
 
             if ($namespaces === []) {
                 continue;
@@ -62,6 +70,14 @@ class ExclusionMatcher
                 'namespaces' => $namespaces,
             ];
         }
+
+        if (count(self::$parsedRulesCache) >= self::MAX_RULES_CACHE_ENTRIES) {
+            $oldestKey = array_key_first(self::$parsedRulesCache);
+            if ($oldestKey !== null) {
+                unset(self::$parsedRulesCache[$oldestKey]);
+            }
+        }
+        self::$parsedRulesCache[$cacheKey] = $rules;
 
         return $rules;
     }
@@ -104,29 +120,65 @@ class ExclusionMatcher
     }
 
     /**
-     * Check whether a logical namespace is excluded directly or via an ancestor exclusion.
+     * Normalize and deduplicate a list of excluded logical namespaces once before scanning.
      *
-     * @param string $logicalNs logical namespace ID (without language prefix)
-     * @param string[] $excludedNamespaces normalized excluded logical namespaces
+     * @param string[] $excludedNamespaces raw or partially normalized namespace IDs
+     * @return string[]
+     */
+    public static function normalizeExcludedNamespaces(array $excludedNamespaces): array
+    {
+        $normalized = [];
+        $seen = [];
+
+        foreach ($excludedNamespaces as $excluded) {
+            $clean = cleanID(trim((string)$excluded, ':'));
+            if ($clean === '' || isset($seen[$clean])) {
+                continue;
+            }
+            $seen[$clean] = true;
+            $normalized[] = $clean;
+        }
+
+        return $normalized;
+    }
+
+    /**
+     * Fast exclusion check assuming both inputs are already normalized with cleanID().
+     *
+     * @param string $normalizedLogicalNs cleaned logical namespace ID
+     * @param string[] $normalizedExcluded pre-normalized excluded logical namespaces
      * @return bool
      */
-    public static function isExcluded(string $logicalNs, array $excludedNamespaces): bool
+    public static function isExcludedNormalized(string $normalizedLogicalNs, array $normalizedExcluded): bool
     {
-        $logicalNs = cleanID(trim($logicalNs, ':'));
-        if ($logicalNs === '') {
+        if ($normalizedLogicalNs === '') {
             return false;
         }
 
-        foreach ($excludedNamespaces as $excluded) {
-            $excluded = cleanID(trim($excluded, ':'));
+        foreach ($normalizedExcluded as $excluded) {
             if ($excluded === '') {
                 continue;
             }
-            if ($logicalNs === $excluded || str_starts_with($logicalNs, $excluded . ':')) {
+            if ($normalizedLogicalNs === $excluded || str_starts_with($normalizedLogicalNs, $excluded . ':')) {
                 return true;
             }
         }
 
         return false;
+    }
+
+    /**
+     * Check whether a logical namespace is excluded directly or via an ancestor exclusion.
+     *
+     * @param string $logicalNs logical namespace ID (without language prefix)
+     * @param string[] $excludedNamespaces excluded logical namespaces
+     * @return bool
+     */
+    public static function isExcluded(string $logicalNs, array $excludedNamespaces): bool
+    {
+        return self::isExcludedNormalized(
+            cleanID(trim($logicalNs, ':')),
+            self::normalizeExcludedNamespaces($excludedNamespaces)
+        );
     }
 }

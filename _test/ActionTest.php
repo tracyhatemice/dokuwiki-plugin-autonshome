@@ -3,6 +3,9 @@
 namespace dokuwiki\plugin\autonshome\test;
 
 use action_plugin_autonshome;
+use dokuwiki\Cache\Cache;
+use dokuwiki\Extension\Event;
+use dokuwiki\Extension\EventHandler;
 use DokuWikiTest;
 use TestRequest;
 use TestResponse;
@@ -19,13 +22,31 @@ class ActionTest extends DokuWikiTest
 
     private string $origDataDir = '';
     private string $testDataDir = '';
+    /** @var array<string, mixed> */
+    private array $savedServer = [];
+    /** @var mixed */
+    private $savedId;
+    /** @var mixed */
+    private $savedAct;
+    /** @var mixed */
+    private $savedUserinfo;
+    /** @var mixed */
+    private $savedAuthAcl;
+    /** @var mixed */
+    private $savedRev;
 
     /** @inheritDoc */
     public function setUp(): void
     {
         parent::setUp();
 
-        global $conf, $cache_wikifn;
+        global $conf, $cache_wikifn, $ID, $ACT, $USERINFO, $AUTH_ACL, $REV;
+        $this->savedServer = $_SERVER;
+        $this->savedId = $ID;
+        $this->savedAct = $ACT;
+        $this->savedUserinfo = $USERINFO;
+        $this->savedAuthAcl = $AUTH_ACL;
+        $this->savedRev = $REV;
         $cache_wikifn = [];
         $this->origDataDir = (string)$conf['datadir'];
         $this->testDataDir = TMP_DIR . '/autonshome_act_' . bin2hex(random_bytes(6));
@@ -38,9 +59,15 @@ class ActionTest extends DokuWikiTest
     /** @inheritDoc */
     public function tearDown(): void
     {
-        global $conf, $cache_wikifn;
+        global $conf, $cache_wikifn, $ID, $ACT, $USERINFO, $AUTH_ACL, $REV;
         $conf['datadir'] = $this->origDataDir;
         $cache_wikifn = [];
+        $_SERVER = $this->savedServer;
+        $ID = $this->savedId;
+        $ACT = $this->savedAct;
+        $USERINFO = $this->savedUserinfo;
+        $AUTH_ACL = $this->savedAuthAcl;
+        $REV = $this->savedRev;
         if ($this->testDataDir !== '' && is_dir($this->testDataDir)) {
             io_rmdir($this->testDataDir, true);
         }
@@ -694,5 +721,528 @@ class ActionTest extends DokuWikiTest
         $response = $this->request('id=zh:start', 'multi', ['user', 'alpha', 'team_b'], $acl, [], $stub);
 
         $this->assertSame([], $response->getData('send_redirect'));
+    }
+
+    /**
+     * Native Cache caches both 1-namespace hits and null misses, invalidates on ACL/config changes,
+     * and recovers cleanly from corrupted cache files.
+     */
+    public function testDiscoveryResultIsCachedAcrossRequestsAndInvalidatesOnAclOrConfigChange(): void
+    {
+        global $conf, $ID, $INPUT, $USERINFO, $AUTH_ACL, $REV, $config_cascade;
+
+        saveWikiText('start', 'Root Start', 'test');
+        saveWikiText('alpha:start', 'Alpha', 'test');
+        saveWikiText('shared:start', 'Shared', 'test');
+
+        // Backdate dependency mtimes so native Cache::useCache() hits deterministically without sleeping
+        $past = time() - 10;
+        @touch($this->testDataDir, $past);
+        if (!empty($conf['changelog']) && file_exists($conf['changelog'])) {
+            @touch($conf['changelog'], $past);
+        }
+        foreach ((array)($config_cascade['acl'] ?? []) as $aclFile) {
+            if (is_string($aclFile) && file_exists($aclFile)) {
+                @touch($aclFile, $past);
+            }
+        }
+
+        $plugin = new class extends action_plugin_autonshome {
+            public int $discoveryCalls = 0;
+            public string $lastCacheFile = '';
+
+            public function getPluginName()
+            {
+                return 'autonshome';
+            }
+
+            protected function discoverSingleAccessibleNamespace(
+                string $dataDir,
+                array $excluded,
+                array $languageRoots,
+                string $activeLangPrefix,
+                string $fallbackLangPrefix,
+                int $maxDepth
+            ): ?string {
+                $this->discoveryCalls++;
+                return parent::discoverSingleAccessibleNamespace(
+                    $dataDir,
+                    $excluded,
+                    $languageRoots,
+                    $activeLangPrefix,
+                    $fallbackLangPrefix,
+                    $maxDepth
+                );
+            }
+
+            protected function createDiscoveryCache(string $cacheKey): Cache
+            {
+                $cache = parent::createDiscoveryCache($cacheKey);
+                $this->lastCacheFile = $cache->cache;
+                return $cache;
+            }
+        };
+
+        $ID = 'start';
+        $REV = null;
+        $conf['plugin']['autonshome'] = ['excluded_namespaces' => '@ALL = shared', 'max_depth' => 16];
+        $plugin->loadConfig();
+        $plugin->setTranslationHelper(null);
+
+        $AUTH_ACL = [
+            "*\t@ALL\t0",
+            "start\t@ALL\t1",
+            "shared:*\t@user\t1",
+            "alpha:*\t@alpha\t1",
+        ];
+        $INPUT->server->set('REMOTE_USER', 'bob');
+        $USERINFO = ['name' => 'bob', 'mail' => 'bob@example.com', 'grps' => ['user', 'alpha']];
+
+        // 1st call misses and populates cache
+        $this->assertSame('alpha:start', $plugin->resolveRedirectTarget());
+        $this->assertSame(1, $plugin->discoveryCalls);
+        $this->assertFileExists($plugin->lastCacheFile);
+
+        // 2nd call hits cache with zero new directory scans
+        $this->assertSame('alpha:start', $plugin->resolveRedirectTarget());
+        $this->assertSame(1, $plugin->discoveryCalls);
+
+        // 0-namespace user (null result) is also cached
+        $INPUT->server->set('REMOTE_USER', 'plain');
+        $USERINFO = ['name' => 'plain', 'mail' => 'plain@example.com', 'grps' => ['user']];
+        $this->assertNull($plugin->resolveRedirectTarget());
+        $this->assertSame(2, $plugin->discoveryCalls);
+        $this->assertNull($plugin->resolveRedirectTarget());
+        $this->assertSame(2, $plugin->discoveryCalls);
+
+        // Mutating $AUTH_ACL invalidates immediately
+        $INPUT->server->set('REMOTE_USER', 'bob');
+        $USERINFO = ['name' => 'bob', 'mail' => 'bob@example.com', 'grps' => ['user', 'alpha']];
+        $AUTH_ACL[] = "extra:*\t@alpha\t1";
+        $this->assertSame('alpha:start', $plugin->resolveRedirectTarget());
+        $this->assertSame(3, $plugin->discoveryCalls);
+
+        // Changing max_depth invalidates immediately
+        $conf['plugin']['autonshome']['max_depth'] = 8;
+        $plugin->loadConfig();
+        $this->assertSame('alpha:start', $plugin->resolveRedirectTarget());
+        $this->assertSame(4, $plugin->discoveryCalls);
+
+        // Corrupted cache file (invalid JSON) recovers cleanly without error
+        file_put_contents($plugin->lastCacheFile, '{not-valid-json');
+        $this->assertSame('alpha:start', $plugin->resolveRedirectTarget());
+        $this->assertSame(5, $plugin->discoveryCalls);
+
+        // Corrupted cache file with empty or uncleaned ns string falls back to live discovery
+        file_put_contents($plugin->lastCacheFile, json_encode(['ns' => '']));
+        $this->assertSame('alpha:start', $plugin->resolveRedirectTarget());
+        $this->assertSame(6, $plugin->discoveryCalls);
+
+        file_put_contents($plugin->lastCacheFile, json_encode(['ns' => '../bad']));
+        $this->assertSame('alpha:start', $plugin->resolveRedirectTarget());
+        $this->assertSame(7, $plugin->discoveryCalls);
+
+        // Direct ?purge=true bypasses cache
+        $INPUT->set('purge', 'true');
+        $this->assertSame('alpha:start', $plugin->resolveRedirectTarget());
+        $this->assertSame(8, $plugin->discoveryCalls);
+        $INPUT->remove('purge');
+
+        // Updating changelog mtime invalidates cache
+        if (!empty($conf['changelog']) && file_exists($conf['changelog'])) {
+            @touch($conf['changelog'], time() + 2);
+            $this->assertSame('alpha:start', $plugin->resolveRedirectTarget());
+            $this->assertSame(9, $plugin->discoveryCalls);
+        }
+    }
+
+    /**
+     * collectLanguageRoots() skips redundant opendir($dataDir) when $helper->translations is declared,
+     * still covers Method 2 defaultlang, and falls back safely for minimal helpers without $translations.
+     */
+    public function testCollectLanguageRootsSkipsDatadirScanWhenTranslationsDeclared(): void
+    {
+        saveWikiText('start', 'Root Start', 'test');
+        saveWikiText('alpha:start', 'Alpha', 'test');
+        saveWikiText('zh:start', 'ZH Start', 'test');
+        saveWikiText('zh:alpha:start', 'ZH Alpha', 'test');
+
+        $acl = [
+            "*\t@ALL\t0",
+            "start\t@ALL\t1",
+            "alpha:*\t@alpha\t1",
+            "zh:start\t@ALL\t1",
+            "zh:alpha:*\t@alpha\t1",
+        ];
+
+        $strictStub = new class {
+            /** @var string[] */
+            public array $translations = ['zh', 'ja'];
+            public string $defaultlang = 'en';
+
+            public function getLangPart(string $id): string
+            {
+                throw new \RuntimeException('getLangPart must not scan datadir when $translations is declared');
+            }
+
+            public function getTransParts(string $id): array
+            {
+                $parts = explode(':', $id, 2);
+                if (count($parts) === 2 && in_array($parts[0], $this->translations, true)) {
+                    return [$parts[0], $parts[1]];
+                }
+                return ['', $id];
+            }
+
+            public function buildTransID(string $lng, string $idpart): array
+            {
+                if ($lng !== '' && in_array($lng, $this->translations, true)) {
+                    return [':' . $lng . ':' . $idpart, $lng];
+                }
+                return [':' . $idpart, ''];
+            }
+        };
+
+        $resp = $this->request('id=start', 'bob', ['user', 'alpha'], $acl, [], $strictStub);
+        $this->assertSame([wl('alpha:start', '', true, '&')], $resp->getData('send_redirect'));
+
+        // Method 2 stub where defaultlang ('en') is not duplicated inside $translations (['zh'])
+        saveWikiText('en:alpha:start', 'EN Alpha', 'test');
+        $aclMethod2 = array_merge($acl, ["en:alpha:*\t@alpha\t1"]);
+        $method2Stub = new class {
+            /** @var string[] */
+            public array $translations = ['zh'];
+            public string $defaultlang = 'en';
+
+            public function getLangPart(string $id): string
+            {
+                throw new \RuntimeException('getLangPart must not scan datadir when $translations is declared');
+            }
+
+            public function getTransParts(string $id): array
+            {
+                $parts = explode(':', $id, 2);
+                if (count($parts) === 2 && in_array($parts[0], ['en', 'zh'], true)) {
+                    return [$parts[0], $parts[1]];
+                }
+                return ['', $id];
+            }
+
+            public function buildTransID(string $lng, string $idpart): array
+            {
+                if ($lng !== '' && in_array($lng, ['en', 'zh'], true)) {
+                    return [':' . $lng . ':' . $idpart, $lng];
+                }
+                return [':' . $idpart, ''];
+            }
+        };
+
+        $respMethod2 = $this->request('id=start', 'bob', ['user', 'alpha'], $aclMethod2, [], $method2Stub);
+        $this->assertSame([wl('alpha:start', '', true, '&')], $respMethod2->getData('send_redirect'));
+
+        // Minimal helper without $translations property falls back to scanning $dataDir and skips symlinks
+        symlink($this->testDataDir . '/zh', $this->testDataDir . '/zh_link');
+        try {
+            $minimalStub = new class {
+                public bool $sawSymlink = false;
+
+                public function getLangPart(string $id): string
+                {
+                    if (str_starts_with($id, 'zh_link:')) {
+                        $this->sawSymlink = true;
+                        return 'zh_link';
+                    }
+                    return str_starts_with($id, 'zh:') ? 'zh' : '';
+                }
+
+                public function getTransParts(string $id): array
+                {
+                    return str_starts_with($id, 'zh:') ? ['zh', substr($id, 3)] : ['', $id];
+                }
+
+                public function buildTransID(string $lng, string $idpart): array
+                {
+                    return $lng === 'zh' ? [':zh:' . $idpart, 'zh'] : [':' . $idpart, ''];
+                }
+            };
+
+            $respMinimal = $this->request('id=start', 'bob', ['user', 'alpha'], $acl, [], $minimalStub);
+            $this->assertSame([wl('alpha:start', '', true, '&')], $respMinimal->getData('send_redirect'));
+            $this->assertFalse($minimalStub->sawSymlink);
+        } finally {
+            @unlink($this->testDataDir . '/zh_link');
+        }
+    }
+
+    /**
+     * Personalized 302 redirect emits Cache-Control: private, no-store, Pragma: no-cache,
+     * merged Vary: Cookie, Authorization, and stops event propagation.
+     */
+    public function testRedirectEmitsNoStoreAndMergedVaryHeaders(): void
+    {
+        global $conf, $ID, $INPUT, $USERINFO, $AUTH_ACL, $REV;
+
+        saveWikiText('start', 'Root Start', 'test');
+        saveWikiText('alpha:start', 'Alpha', 'test');
+
+        $plugin = new class extends action_plugin_autonshome {
+            /** @var string[] */
+            public array $sentHeaders = [];
+            /** @var string[] */
+            public array $existingHeaders = [];
+            public ?int $sentStatus = null;
+            public ?string $redirectedTo = null;
+
+            public function getPluginName()
+            {
+                return 'autonshome';
+            }
+
+            protected function sendHeader(string $header, bool $replace = true): void
+            {
+                $this->sentHeaders[] = $header;
+            }
+
+            protected function sendStatus(int $status): void
+            {
+                $this->sentStatus = $status;
+            }
+
+            protected function redirect(string $url): void
+            {
+                $this->redirectedTo = $url;
+            }
+
+            protected function getSentHeaders(): array
+            {
+                return $this->existingHeaders;
+            }
+        };
+
+        $ID = 'start';
+        $REV = null;
+        $conf['plugin']['autonshome'] = [];
+        $plugin->loadConfig();
+        $plugin->setTranslationHelper(null);
+        $AUTH_ACL = [
+            "*\t@ALL\t0",
+            "start\t@ALL\t1",
+            "alpha:*\t@alpha\t1",
+        ];
+        $INPUT->server->set('REMOTE_USER', 'bob');
+        $USERINFO = ['name' => 'bob', 'mail' => 'bob@example.com', 'grps' => ['user', 'alpha']];
+
+        // Case 1: Merges Cookie and Authorization into existing Vary
+        $plugin->existingHeaders = ['Vary: Accept-Encoding'];
+        $act = 'show';
+        $event = new Event('ACTION_ACT_PREPROCESS', $act);
+        $plugin->handleActPreprocess($event, null);
+
+        $this->assertSame(302, $plugin->sentStatus);
+        $this->assertSame(wl('alpha:start', '', true, '&'), $plugin->redirectedTo);
+        $this->assertContains('Cache-Control: private, no-store', $plugin->sentHeaders);
+        $this->assertContains('Pragma: no-cache', $plugin->sentHeaders);
+        $this->assertContains('Vary: Accept-Encoding, Cookie, Authorization', $plugin->sentHeaders);
+        $this->assertFalse($event->mayRunDefault());
+        $this->assertFalse($event->mayPropagate());
+
+        // Case 2: Preserves Vary: *
+        $plugin->existingHeaders = ['Vary: *'];
+        $plugin->sentHeaders = [];
+        $event2 = new Event('ACTION_ACT_PREPROCESS', $act);
+        $plugin->handleActPreprocess($event2, null);
+
+        $this->assertContains('Vary: *', $plugin->sentHeaders);
+    }
+
+    /**
+     * ACTION_HEADERS_SEND merges Vary: Cookie, Authorization only on root start pages when useacl is enabled.
+     */
+    public function testActionHeadersSendMergesVaryOnlyOnRootStartWithAclEnabled(): void
+    {
+        global $conf, $ID;
+
+        /** @var action_plugin_autonshome $plugin */
+        $plugin = plugin_load('action', 'autonshome');
+        $plugin->loadConfig();
+        $plugin->setTranslationHelper($this->makeTranslationStub());
+
+        // Root start with useacl=1 merges Cookie, Authorization without duplicates
+        $conf['useacl'] = 1;
+        $ID = 'start';
+        $headers = ['Content-Type: text/html; charset=utf-8', 'Vary: Accept-Encoding', 'Vary: cookie'];
+        $plugin->handleHeadersSend(new Event('ACTION_HEADERS_SEND', $headers), null);
+        $this->assertSame(
+            ['Content-Type: text/html; charset=utf-8', 'Vary: Accept-Encoding, cookie, Authorization'],
+            $headers
+        );
+
+        // Translated root start also merges Vary
+        $ID = 'zh:start';
+        $headers = ['Content-Type: text/html; charset=utf-8'];
+        $plugin->handleHeadersSend(new Event('ACTION_HEADERS_SEND', $headers), null);
+        $this->assertSame(
+            ['Content-Type: text/html; charset=utf-8', 'Vary: Cookie, Authorization'],
+            $headers
+        );
+
+        // Vary: * is preserved intact
+        $headers = ['Content-Type: text/html; charset=utf-8', 'Vary: Accept-Encoding, *'];
+        $plugin->handleHeadersSend(new Event('ACTION_HEADERS_SEND', $headers), null);
+        $this->assertSame(['Content-Type: text/html; charset=utf-8', 'Vary: *'], $headers);
+
+        // Non-start page leaves headers untouched
+        $ID = 'alpha:guide';
+        $headers = ['Content-Type: text/html; charset=utf-8'];
+        $plugin->handleHeadersSend(new Event('ACTION_HEADERS_SEND', $headers), null);
+        $this->assertSame(['Content-Type: text/html; charset=utf-8'], $headers);
+
+        // Disabled ACL leaves headers untouched even on root start
+        $conf['useacl'] = 0;
+        $ID = 'start';
+        $headers = ['Content-Type: text/html; charset=utf-8'];
+        $plugin->handleHeadersSend(new Event('ACTION_HEADERS_SEND', $headers), null);
+        $this->assertSame(['Content-Type: text/html; charset=utf-8'], $headers);
+
+        // Preserves Vary headers already queued via PHP header() (e.g. Vary: User-Agent or Vary: *)
+        $conf['useacl'] = 1;
+        $ID = 'start';
+        $seamPlugin = new class extends action_plugin_autonshome {
+            /** @var string[] */
+            public array $queuedHeaders = [];
+            public int $helperLoads = 0;
+
+            public function getPluginName()
+            {
+                return 'autonshome';
+            }
+
+            protected function getSentHeaders(): array
+            {
+                return $this->queuedHeaders;
+            }
+
+            protected function getTranslationHelper(): ?object
+            {
+                $this->helperLoads++;
+                return parent::getTranslationHelper();
+            }
+        };
+        $seamPlugin->loadConfig();
+        $seamPlugin->setTranslationHelper(null);
+
+        $seamPlugin->queuedHeaders = ['Vary: User-Agent'];
+        $headers = ['Content-Type: text/html; charset=utf-8'];
+        $seamPlugin->handleHeadersSend(new Event('ACTION_HEADERS_SEND', $headers), null);
+        $this->assertSame(
+            ['Content-Type: text/html; charset=utf-8', 'Vary: User-Agent, Cookie, Authorization'],
+            $headers
+        );
+
+        $seamPlugin->queuedHeaders = ['Vary: *'];
+        $headers = ['Content-Type: text/html; charset=utf-8'];
+        $seamPlugin->handleHeadersSend(new Event('ACTION_HEADERS_SEND', $headers), null);
+        $this->assertSame(['Content-Type: text/html; charset=utf-8', 'Vary: *'], $headers);
+
+        // Non-start page short-circuits before loading Translation helper
+        $ID = 'alpha:guide';
+        $seamPlugin->helperLoads = 0;
+        $headers = ['Content-Type: text/html; charset=utf-8'];
+        $seamPlugin->handleHeadersSend(new Event('ACTION_HEADERS_SEND', $headers), null);
+        $this->assertSame(0, $seamPlugin->helperLoads);
+        $this->assertSame(['Content-Type: text/html; charset=utf-8'], $headers);
+    }
+
+    /**
+     * Hook runs on ACTION_ACT_PREPROCESS BEFORE at sequence 200 so seq=0 (robot404) and seq=100 (noagent) run first.
+     */
+    public function testHookRunsOnActionActPreprocessAfterLowerSequenceHooks(): void
+    {
+        global $conf, $ID, $INPUT, $USERINFO, $AUTH_ACL, $REV;
+
+        saveWikiText('start', 'Root Start', 'test');
+        saveWikiText('alpha:start', 'Alpha', 'test');
+
+        $ID = 'start';
+        $REV = null;
+        $conf['plugin']['autonshome'] = [];
+        $AUTH_ACL = [
+            "*\t@ALL\t0",
+            "start\t@ALL\t1",
+            "alpha:*\t@alpha\t1",
+        ];
+        $INPUT->server->set('REMOTE_USER', 'bob');
+        $USERINFO = ['name' => 'bob', 'mail' => 'bob@example.com', 'grps' => ['user', 'alpha']];
+
+        $plugin = new class extends action_plugin_autonshome {
+            public bool $redirected = false;
+
+            public function getPluginName()
+            {
+                return 'autonshome';
+            }
+
+            protected function sendHeader(string $header, bool $replace = true): void
+            {
+            }
+
+            protected function sendStatus(int $status): void
+            {
+            }
+
+            protected function redirect(string $url): void
+            {
+                $this->redirected = true;
+            }
+
+            protected function getSentHeaders(): array
+            {
+                return [];
+            }
+        };
+        $plugin->loadConfig();
+        $plugin->setTranslationHelper(null);
+
+        $controller = new class extends EventHandler {
+            public function __construct()
+            {
+            }
+        };
+
+        // Register autonshome FIRST (mimicking alphabetical order 'autonshome' < 'noagent' < 'robot404')
+        $plugin->register($controller);
+        $this->assertTrue($controller->hasHandlerForEvent('ACTION_ACT_PREPROCESS', 'BEFORE'));
+        $this->assertTrue($controller->hasHandlerForEvent('ACTION_HEADERS_SEND', 'BEFORE'));
+
+        // Register a seq=100 hook AFTER autonshome
+        $order = [];
+        $stop = true;
+        $controller->register_hook(
+            'ACTION_ACT_PREPROCESS',
+            'BEFORE',
+            null,
+            static function (Event $event) use (&$order, &$stop): void {
+                $order[] = 'seq100';
+                if ($stop) {
+                    $event->stopPropagation();
+                }
+            },
+            null,
+            100
+        );
+
+        $act = 'show';
+        $event = new Event('ACTION_ACT_PREPROCESS', $act);
+        $controller->process_event($event, 'BEFORE');
+        $this->assertSame(['seq100'], $order);
+        $this->assertFalse($plugin->redirected);
+
+        // When seq=100 hook lets propagation continue, autonshome redirects after it
+        $stop = false;
+        $order = [];
+        $event2 = new Event('ACTION_ACT_PREPROCESS', $act);
+        $controller->process_event($event2, 'BEFORE');
+        $this->assertSame(['seq100'], $order);
+        $this->assertTrue($plugin->redirected);
     }
 }

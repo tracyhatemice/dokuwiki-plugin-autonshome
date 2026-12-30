@@ -56,9 +56,10 @@ class GeneralTest extends DokuWikiTest
         include $confFile;
         include $metaFile;
 
-        $this->assertSame(['excluded_namespaces', 'use_translation'], array_keys($conf));
+        $this->assertSame(['excluded_namespaces', 'use_translation', 'max_depth'], array_keys($conf));
         $this->assertSame('', $conf['excluded_namespaces']);
         $this->assertSame(1, $conf['use_translation']);
+        $this->assertSame(16, $conf['max_depth']);
 
         foreach ($conf as $key => $value) {
             $this->assertArrayHasKey(
